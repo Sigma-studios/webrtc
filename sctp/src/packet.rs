@@ -244,6 +244,61 @@ impl Packet {
 mod test {
     use super::*;
 
+    /// A packet with a valid checksum around `chunks`.
+    fn packet_of(chunks: &[u8]) -> Bytes {
+        let mut raw = vec![0x13, 0x88, 0x13, 0x88, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0];
+        raw.extend_from_slice(chunks);
+        let checksum = generate_packet_checksum(&Bytes::copy_from_slice(&raw));
+        raw[8..12].copy_from_slice(&checksum.to_le_bytes());
+        Bytes::from(raw)
+    }
+
+    const FORWARD_TSN: [u8; 8] = [0xc0, 0, 0, 8, 0, 0, 0, 100];
+    const FORWARD_TSN_WITH_STREAM: [u8; 12] = [0xc0, 0, 0, 12, 0, 0, 0, 100, 0, 1, 0, 2];
+    const SACK: [u8; 16] = [3, 0, 0, 16, 0, 0, 3, 232, 0, 0, 255, 255, 0, 0, 0, 0];
+    const DATA: [u8; 20] = [
+        0, 0x07, 0, 17, 0, 0, 0, 101, 0, 1, 0, 0, 0, 0, 0, 53, 0xab, 0, 0, 0,
+    ];
+
+    /// RFC 9260 §6.10: control chunks go ahead of DATA, so a FORWARD-TSN bundled with anything
+    /// else is usually not last. Its parser used to read the chunks after it as stream entries,
+    /// and the whole packet — the SACK and DATA in it included — was dropped.
+    #[test]
+    fn test_packet_unmarshal_forward_tsn_followed_by_other_chunks() -> Result<()> {
+        for (chunks, count) in [
+            ([&FORWARD_TSN[..], &SACK[..]].concat(), 2),
+            ([&FORWARD_TSN_WITH_STREAM[..], &SACK[..]].concat(), 2),
+            ([&FORWARD_TSN[..], &DATA[..]].concat(), 2),
+            ([&SACK[..], &FORWARD_TSN[..], &DATA[..]].concat(), 3),
+            ([&SACK[..], &FORWARD_TSN[..]].concat(), 2),
+        ] {
+            let pkt = Packet::unmarshal(&packet_of(&chunks))?;
+            assert_eq!(pkt.chunks.len(), count);
+            let fwd = pkt
+                .chunks
+                .iter()
+                .find_map(|c| c.as_any().downcast_ref::<ChunkForwardTsn>())
+                .expect("the FORWARD-TSN is parsed");
+            assert_eq!(fwd.new_cumulative_tsn, 100);
+            assert!(
+                fwd.streams.len() <= 1,
+                "no stream entry read past the chunk"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_packet_unmarshal_forward_tsn_with_bad_length_fails() {
+        for malformed in [
+            vec![0xc0, 0, 0, 4],
+            vec![0xc0, 0, 0, 10, 0, 0, 0, 100, 0, 1, 0, 0],
+        ] {
+            let chunks = [malformed, SACK.to_vec()].concat();
+            assert!(Packet::unmarshal(&packet_of(&chunks)).is_err());
+        }
+    }
+
     #[test]
     fn test_packet_unmarshal() -> Result<()> {
         let result = Packet::unmarshal(&Bytes::new());
