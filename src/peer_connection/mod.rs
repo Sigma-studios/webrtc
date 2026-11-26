@@ -2093,6 +2093,108 @@ mod virtual_clock_tests {
         assert!(a.now() > b.now());
     }
 
+    /// Once ICE has selected a pair, nothing in bringing the connection up waits on a timer: the
+    /// DTLS client sends its ClientHello as soon as the pair is selected, and SCTP sends its
+    /// INIT as soon as DTLS is up. So the data channel opens within a few round trips of ICE
+    /// connecting, which on this network take no time at all.
+    ///
+    /// Both used to wait for the next timer instead. The ClientHello sat in the DTLS endpoint
+    /// until a timeout drained it, and whatever the core queued while the driver took its events
+    /// and reads went out only once something else woke the driver: 200 ms and 600 ms here.
+    ///
+    /// The clock moves a millisecond at a time rather than not at all: the driver handles a
+    /// second already-expired deadline only once a millisecond has passed since the first. ICE
+    /// itself is not timed here; it nominates on its check interval.
+    #[test]
+    fn a_data_channel_opens_without_waiting_for_a_timer() {
+        use crate::data_channel::RTCDataChannelState;
+
+        const STEP: Duration = Duration::from_millis(1);
+        const GIVE_UP_AFTER: Duration = Duration::from_secs(2);
+        const OPENS_WITHIN_OF_ICE: Duration = Duration::from_millis(10);
+
+        let network = Arc::new(MockUDPNetwork::new());
+        let driver = MockRuntime::new();
+        driver.block_on(Box::pin(async {
+            let offerer = build_peer(&network).await;
+            let answerer = build_peer(&network).await;
+            let channel = offerer
+                .pc
+                .create_data_channel("probe", None)
+                .await
+                .expect("create data channel");
+
+            let offer = offerer.pc.create_offer(None).await.expect("create offer");
+            offerer
+                .pc
+                .set_local_description(offer.clone())
+                .await
+                .expect("set local description");
+            answerer
+                .pc
+                .set_remote_description(offer)
+                .await
+                .expect("set remote description");
+            let answer = answerer
+                .pc
+                .create_answer(None)
+                .await
+                .expect("create answer");
+            answerer
+                .pc
+                .set_local_description(answer.clone())
+                .await
+                .expect("set local description");
+            offerer
+                .pc
+                .set_remote_description(answer)
+                .await
+                .expect("set remote description");
+
+            // Trickle candidates as they appear, a step of the clock at a time.
+            let mut state = RTCDataChannelState::Connecting;
+            let mut elapsed = Duration::ZERO;
+            let mut ice_connected_at = None;
+            while elapsed < GIVE_UP_AFTER {
+                for c in offerer.rec.take_candidates() {
+                    answerer.pc.add_ice_candidate(c).await.ok();
+                }
+                for c in answerer.rec.take_candidates() {
+                    offerer.pc.add_ice_candidate(c).await.ok();
+                }
+                settle();
+                if ice_connected_at.is_none()
+                    && offerer.rec.saw_ice(RTCIceConnectionState::Connected)
+                    && answerer.rec.saw_ice(RTCIceConnectionState::Connected)
+                {
+                    ice_connected_at = Some(elapsed);
+                }
+                state = channel.ready_state().await.expect("ready state");
+                if state == RTCDataChannelState::Open {
+                    break;
+                }
+                advance_both(&offerer.rt, &answerer.rt, STEP);
+                elapsed += STEP;
+            }
+            assert_eq!(
+                state,
+                RTCDataChannelState::Open,
+                "the channel never opened; offerer ICE {:?} and connection {:?}, answerer ICE \
+                 {:?} and connection {:?}",
+                offerer.rec.ice_states(),
+                offerer.rec.conn_states(),
+                answerer.rec.ice_states(),
+                answerer.rec.conn_states(),
+            );
+            let ice_connected_at = ice_connected_at.expect("ICE connected before the channel");
+            assert!(
+                elapsed - ice_connected_at <= OPENS_WITHIN_OF_ICE,
+                "the channel opened {:?} after ICE connected; DTLS and SCTP waited on a timer",
+                elapsed - ice_connected_at
+            );
+        }));
+    }
+
     #[test]
     fn ice_connects_under_a_virtual_clock() {
         let network = Arc::new(MockUDPNetwork::new());

@@ -850,6 +850,12 @@ where
             self.poll_writes().await?;
             self.poll_events().await;
             self.poll_reads().await?;
+            // Taking events and reads out of the core advances it, and what it queues to send
+            // while doing so (the SCTP INIT once DTLS is up, for one) has no wake of its own.
+            // Flushed only at the top of the loop, it waited for the `select!` below to wake on
+            // something unrelated: the next timer, often an ICE check 200 ms out. Flush again
+            // before deciding how long to sleep.
+            self.poll_writes().await?;
 
             // Wake senders blocked in `DataChannel::writable()`: the poll_* passes above
             // applied any SCTP buffer releases (acked/abandoned bytes) to the per-channel
