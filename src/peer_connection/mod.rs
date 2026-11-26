@@ -1289,6 +1289,11 @@ impl PeerConnection for PeerConnectionImpl {
             let mut core = self.inner.core.lock().await;
             core.add_remote_candidate(candidate.clone())?;
         }
+        // The agent pairs the candidate and wants those pairs checked now; the driver has to
+        // re-poll its timeout to see that. Without this wake a candidate trickled in after the
+        // remote description waited for the next scheduled check, up to the 200 ms check
+        // interval, as `set_remote_description` explains for the first checks.
+        self.inner.wake_writes().await;
 
         let candidate_str = match candidate.candidate.strip_prefix("candidate:") {
             Some(s) => s,
@@ -1679,6 +1684,56 @@ mod tests {
                 result.is_err(),
                 "build() must surface the driver's bind failure"
             );
+        }));
+    }
+
+    // A trickled candidate gives the ICE agent new pairs to check, at once; the driver only sees
+    // that if it is woken to re-poll its timeout. Without the wake, a candidate that arrived
+    // after the remote description waited for the next scheduled check, up to the 200 ms check
+    // interval.
+    #[test]
+    fn add_ice_candidate_wakes_driver() {
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            let (remote_inner, _remote_events) = new_test_peer_connection().await;
+            let remote = PeerConnectionImpl {
+                inner: remote_inner,
+                driver_handle: Mutex::new(None),
+                driver_stopped: Mutex::new(None),
+                dedicated_reactor: false,
+            };
+            let _dc = remote.create_data_channel("test", None).await.unwrap();
+            let offer = remote.create_offer(None).await.unwrap();
+
+            let (inner, mut driver_event_rx) = new_test_peer_connection().await;
+            let pc = PeerConnectionImpl {
+                inner,
+                driver_handle: Mutex::new(None),
+                driver_stopped: Mutex::new(None),
+                dedicated_reactor: false,
+            };
+            pc.set_remote_description(offer).await.unwrap();
+            // Take the description's own wake, and clear the flag as a driver iteration would.
+            assert!(matches!(
+                driver_event_rx.recv().await,
+                Some(PeerConnectionDriverEvent::WriteNotify)
+            ));
+            pc.inner.write_pending.store(false, Ordering::Release);
+
+            pc.add_ice_candidate(RTCIceCandidateInit {
+                candidate: "candidate:1 1 udp 2130706431 127.0.0.1 50000 typ host".to_owned(),
+                sdp_mid: Some("0".to_owned()),
+                sdp_mline_index: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            let event = timeout(&*rt, Duration::from_secs(1), driver_event_rx.recv())
+                .await
+                .expect("driver should be woken within 1s")
+                .expect("driver event channel should not be closed");
+            assert!(matches!(event, PeerConnectionDriverEvent::WriteNotify));
         }));
     }
 
